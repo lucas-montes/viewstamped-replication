@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    sync::mpsc::{Receiver, Sender},
     time::{Duration, Instant},
 };
 
@@ -131,20 +132,6 @@ trait Service {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Node<
-    Msg: Default,
-    Rsp: Default,
-    S: Service + Default,
-    C: Default + std::fmt::Debug + BackupsClient,
-> {
-    state: State<Msg, Rsp, C>,
-    service: S,
-    /// The time to wait in between requests to send the commit msg to backups
-    commit_timeout: Duration,
-    last_commit_sent: Option<Instant>,
-}
-
 #[derive(Debug)]
 pub struct PrepareMessage<Msg> {
     view_number: u128,
@@ -165,6 +152,22 @@ pub enum PreResponse<Msg, Rsp> {
     Prepare(PrepareMessage<Msg>),
 }
 
+#[derive(Debug)]
+pub struct Node<
+    Msg: Default,
+    Rsp: Default,
+    S: Service + Default,
+    C: Default + std::fmt::Debug + BackupsClient,
+> {
+    state: State<Msg, Rsp, C>,
+    service: S,
+    /// The time to wait in between requests to send the commit msg to backups
+    commit_timeout: Duration,
+    last_commit_sent: Option<Instant>,
+    server_channel_tx: Sender<Option<Response<Rsp>>>,
+    server_channel_rx: Receiver<Request<Msg>>,
+}
+
 impl<
     Msg: Default + Clone,
     Rsp: Default + Clone,
@@ -172,11 +175,37 @@ impl<
     C: Default + std::fmt::Debug + BackupsClient<Msg = Msg>,
 > Node<Msg, Rsp, S, C>
 {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(
+        server_channel_tx: Sender<Option<Response<Rsp>>>,
+        server_channel_rx: Receiver<Request<Msg>>,
+    ) -> Self {
+        Self {
+            commit_timeout: Duration::from_secs(3),
+            server_channel_tx,
+            server_channel_rx,
+            last_commit_sent: None,
+            state: State::default(),
+            service: S::default(),
+        }
     }
 
-    pub fn new_request(&self, operation: Msg, client: ClientId) -> Request<Msg> {
+    fn run(&mut self) {
+        loop {
+            if let Ok(request) = self.server_channel_rx.try_recv() {
+                let response = self.handle_request(request);
+                if let Err(err) = self.server_channel_tx.send(response) {
+                    eprintln!("{:?}", err);
+                };
+            };
+            if let Some(last_commit) = self.last_commit_sent {
+                if last_commit.elapsed() > self.commit_timeout {
+                    self.send_commit_message();
+                }
+            };
+        }
+    }
+
+    fn new_request(&self, operation: Msg, client: ClientId) -> Request<Msg> {
         let last_request_num = match self.state.client_table.get(&client) {
             Some(entry) => entry.request_number,
             None => 0,
@@ -241,6 +270,7 @@ impl<
                 .client
                 .send_prepare_message(enriched_message.clone());
         }
+        //TODO: check that we receive at least the min number of successful responses
         self.last_commit_sent = Some(Instant::now());
         self.service.send_message(prepare_message.message.operation)
     }
